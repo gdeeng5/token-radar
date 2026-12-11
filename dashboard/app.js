@@ -10,7 +10,7 @@
   if (!DATA) return;
   var app = document.getElementById('board');
   var state = { q: '', cat: 'all', ch: 'all', scope: 'all', band: 'all', tab: 'pre', sort: 'implied', dir: -1, selected: null };
-  var MC = DATA.mc; // [growthW, growthLo, growthHi, matLo, matRange, matDays, unknownAge, breadthStep, breadthMax, minSample, multLo, multHi]
+  var MC = DATA.mc; // [growthW, growthLo, growthHi, matLo, matRange, matDays, unknownAge, breadthStep, breadthMax, minSample, multLo, multHi, heatW, heatLo, heatHi, heatMinSample, domCap, domW, domMinCat]
   var FLOOR = DATA.fl;
 
   function usd(n) {
@@ -29,7 +29,7 @@
     if (d >= 365) return (d / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(d)) + 'd';
   }
-  // The model in four functions: the page re-derives every multiplier from the raw figures plus
+  // The model in six functions: the page re-derives every multiplier from the raw figures plus
   // the calibration table and the model constants, and checks the number board.json carries, so the
   // page's code and the board's data are visibly the same arithmetic.
   function round4(n) { return Math.round(n * 1e4) / 1e4; }
@@ -37,7 +37,11 @@
   function growthMult(r) { var g = Math.min(MC[2], Math.max(MC[1], r[7] === null ? 0 : r[7])); return round4(1 + (g / 100) * MC[0]); }
   function maturityMult(r) { var a = r[8] === null ? MC[6] : r[8]; return round4(MC[3] + (Math.min(Math.max(a, 0), MC[5]) / MC[5]) * MC[4]); }
   function breadthMult(r) { return round4(1 + Math.min(Math.max(r[5] - 1, 0), MC[8]) * MC[7]); }
-  function impliedOf(r) { return Math.max(1, Math.round(r[6] * catMult(r) * growthMult(r) * maturityMult(r) * breadthMult(r))); }
+  function heatPct(r) { var hit = DATA.cal[r[3]]; if (!hit || hit[2] === null || hit[2] === undefined) return null; return round4(hit[2] - DATA.gh); }
+  function heatMult(r) { var h = heatPct(r); if (h === null) return 1; return round4(1 + Math.min(MC[14], Math.max(MC[13], h)) * MC[12]); }
+  function shareOf(r) { var hit = DATA.cal[r[3]]; if (!hit || !hit[3]) return 0; return r[6] / hit[3]; }
+  function domMult(r) { var hit = DATA.cal[r[3]]; if (!hit || hit[4] < MC[18]) return 1; return round4(1 + Math.min(shareOf(r), MC[16]) * MC[17]); }
+  function impliedOf(r) { return Math.max(1, Math.round(r[6] * catMult(r) * growthMult(r) * maturityMult(r) * breadthMult(r) * heatMult(r) * domMult(r))); }
   function catName(r) { return DATA.cats[r[3]] || 'Other'; }
   function chainNames(r) { return r[4].map(function (i) { return DATA.ch[i]; }); }
   function isWatchlist(r) { return r[6] >= FLOOR; }
@@ -99,6 +103,14 @@
     if (t.length < 20) t = t + ' Hold the position and check the protocol\'s own page.';
     return t;
   }
+  function riskStep(r, capital) {
+    var half = Math.max(25, Math.round(capital / 2));
+    var g = r[7];
+    if (g === null || g === undefined) return ['The snapshot reports no seven-day TVL change for this protocol: use the standard size, $' + capital + ", and check the protocol's own page before adding more.", 'the size above, no extra cost', '10 minutes to check'];
+    if (g <= -10) return ['TVL fell ' + Math.abs(g).toFixed(1) + '% in the last 7 days: start with half the usual size, $' + half + ', and re-check the protocol in a week before adding more.', 'the size above, no extra cost', '10 minutes to check'];
+    if (g >= 25) return ['TVL rose ' + g.toFixed(1) + '% in the last 7 days and the crowd is arriving: keep the position small, $' + half + ', and do not chase the move.', 'the size above, no extra cost', '10 minutes to check'];
+    return ['TVL moved ' + (g > 0 ? '+' : '') + g.toFixed(1) + '% in the last 7 days: the standard size, $' + capital + ', fits the current pace.', 'the size above, no extra cost', '10 minutes to check'];
+  }
   function farmSteps(r) {
     var chains = chainNames(r), capital = capitalFor(r), hold = holdFor(r[8]);
     var multi = r[5] > 1;
@@ -108,9 +120,11 @@
       multi
         ? ['Repeat a smaller position of $' + Math.max(25, Math.round(capital / 2)) + ' on ' + (chains[1] || 'its second chain') + ' so the activity is counted on more than one chain.', 'about $4 of gas', '10 minutes']
         : ['Open the protocol\'s own points or rewards page and confirm the wallet is being tracked before you commit more.', 'nothing to check', '10 minutes'],
+      riskStep(r, capital),
       ['Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', 'about $2 of gas a week', '10 minutes a week'],
       ['Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', 'the $' + capital + ' stays in the position', hold + ' days'],
       ['When a claim opens, use only the link the protocol itself publishes, and never pay a fee to claim.', 'no fee to check; gas to claim only', '10 minutes'],
+      ['Before you buy or claim a new token, match its contract address against the address the protocol itself publishes; a same-name fake token is the usual scam.', 'nothing to check', '10 minutes'],
       ['Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', 'nothing but the log', '5 minutes']
     ];
     return steps.map(stepText);
@@ -295,21 +309,24 @@
   function modelPanel() {
     var calRows = DATA.cats.map(function (c, i) {
       var hit = DATA.cal[i];
+      var heat = hit && hit[2] !== null && hit[2] !== undefined ? (hit[2] - DATA.gh > 0 ? '+' : '') + (hit[2] - DATA.gh).toFixed(2) + '%' : 'n/a';
       return el('tr', null,
         el('td', { text: c }),
         el('td', { class: 'num', text: hit ? String(hit[1]) : '0' }),
-        el('td', { class: 'num', text: hit ? hit[0].toFixed(4) : 'fallback ' + DATA.gm.toFixed(4) }));
+        el('td', { class: 'num', text: hit && hit[1] >= MC[9] ? hit[0].toFixed(4) : 'fallback ' + DATA.gm.toFixed(4) }),
+        el('td', { class: 'num', text: heat }),
+        el('td', { class: 'num', text: hit ? String(hit[4]) : '0' }));
     });
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. The category multiple is not a guess: it is the median market-cap-to-TVL ratio of the live-token protocols in that category, read off this same snapshot.' }),
       el('div', { class: 'formula' },
-        'implied = round( tvl_usd x catMult x (1 + clamp(change_7d, ' + MC[1] + ', ' + MC[2] + ') / 100 x ' + MC[0] + ') x (' + MC[3] + ' + min(age_days, ' + MC[5] + ') / ' + MC[5] + ' x ' + MC[4] + ') x (1 + min(chains - 1, ' + MC[8] + ') x ' + MC[7] + ') )'),
-      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + MC[6] + ' days. Chain breadth adds up to ' + Math.round(MC[7] * MC[8] * 100) + '% for protocols deployed on many chains. A category with fewer than ' + MC[9] + ' live protocols falls back to the global median, ' + DATA.gm.toFixed(4) + '; every multiple is clamped to [' + MC[10] + ', ' + MC[11] + ']. Protocols whose token records no market cap are left out of the medians.' }),
+        'implied = round( tvl_usd x catMult x (1 + clamp(change_7d, ' + MC[1] + ', ' + MC[2] + ') / 100 x ' + MC[0] + ') x (' + MC[3] + ' + min(age_days, ' + MC[5] + ') / ' + MC[5] + ' x ' + MC[4] + ') x (1 + min(chains - 1, ' + MC[8] + ') x ' + MC[7] + ') x (1 + clamp(catHeat, ' + MC[13] + ', ' + MC[14] + ') x ' + MC[12] + ') x (1 + min(share, ' + MC[16] + ') x ' + MC[17] + ') )'),
+      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + MC[6] + ' days. Chain breadth adds up to ' + Math.round(MC[7] * MC[8] * 100) + '% for protocols deployed on many chains. Category heat is the category\u2019s median seven-day change against the snapshot\u2019s own median (' + (DATA.gh > 0 ? '+' : '') + DATA.gh.toFixed(2) + '%): a category falling slower, or rising faster, than the market earns a premium, up to ' + Math.round(MC[12] * MC[14] * 100) + '%. Dominance is the protocol\u2019s share of its category\u2019s total TVL: the category\u2019s leader earns up to ' + Math.round(MC[16] * MC[17] * 100) + '%, and a category of fewer than ' + MC[18] + ' protocols has no leader. A category with fewer than ' + MC[9] + ' live protocols falls back to the global median, ' + DATA.gm.toFixed(4) + '; every multiple is clamped to [' + MC[10] + ', ' + MC[11] + ']. Protocols whose token records no market cap are left out of the medians.' }),
       el('table', { class: 'cal' },
-        el('thead', null, el('tr', null, el('th', { text: 'Category' }), el('th', { text: 'Live sampled' }), el('th', { text: 'Multiple used' }))),
+        el('thead', null, el('tr', null, el('th', { text: 'Category' }), el('th', { text: 'Live sampled' }), el('th', { text: 'Multiple used' }), el('th', { text: '7d heat' }), el('th', { text: 'Protocols' }))),
         el('tbody', null, calRows)),
-      el('p', { class: 'sub', text: 'The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' }));
+      el('p', { class: 'sub', text: 'The early radar is every pre-token protocol below the watchlist floor that the watchlist rule keeps — no wrapped, staked or bridged product is ranked as a launch candidate — and the live-token protocols are set aside with their market caps shown.' }));
   }
   var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
   dialog.addEventListener('close', function () { state.selected = null; writeHash(); });
@@ -338,6 +355,10 @@
         el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(growthMult(row)) })),
         el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(maturityMult(row)) })),
         el('div', null, el('span', { text: 'Breadth multiplier' }), el('b', { class: 'num', text: String(breadthMult(row)) })),
+        el('div', null, el('span', { text: 'Category heat' }), el('b', { class: 'num', text: heatPct(row) === null ? 'n/a' : pct(heatPct(row)) })),
+        el('div', null, el('span', { text: 'Heat multiplier' }), el('b', { class: 'num', text: String(heatMult(row)) })),
+        el('div', null, el('span', { text: 'Category share' }), el('b', { class: 'num', text: (shareOf(row) * 100).toFixed(1) + '%' })),
+        el('div', null, el('span', { text: 'Dominance multiplier' }), el('b', { class: 'num', text: String(domMult(row)) })),
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: usd(row[9]) }))),
       el('p', { class: 'sub', text: 'Model ' + DATA.mv + ': the same function scores every protocol. The page recomputes this row as ' + usd(recomputed) + (recomputed === row[9] ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })));
     dialog.appendChild(el('section', { class: 'detail-section' },
